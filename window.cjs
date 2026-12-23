@@ -1,24 +1,37 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict');
 const html=fs.readFileSync('index.html','utf8'),code=fs.readFileSync('game.js','utf8');
 const ctx=new Proxy({createLinearGradient:()=>({addColorStop(){}})},{get:(o,k)=>o[k]||(()=>{})});
-async function test(coin){
+async function test(prefix){
  const el={};for(let [,id] of html.matchAll(/id="([^"]+)"/g))el[id]={style:{},append(){},value:0,checked:true,getContext:()=>ctx,clientWidth:300,clientHeight:160};
- let now=Date.now(),data;
- if(process.env.WG_DATA){
-  const read=name=>JSON.parse(fs.readFileSync(process.env.WG_DATA+'/'+name));
-  data={products:read('wgp'),trades:read(coin+'-USD-trades'),candles:read(coin+'-USD-candles')};
-  now=Date.parse(data.trades[0].time)+500;
- }
- const box=vm.createContext({document:{getElementById:id=>el[id],createElement:()=>({})},window:{addEventListener(){}},devicePixelRatio:1,URLSearchParams,AbortSignal,location:{search:'?coin='+coin},Date:class extends Date{static now(){return now}},setTimeout(){},setInterval(){},WebSocket:class{},fetch:async url=>{
+ const read=name=>JSON.parse(fs.readFileSync(prefix+name));
+ const data=prefix===null?null:{pools:read('pools'),trades:read('trades'),minute:read('minute')};
+ const address=data?data.pools.data[0].relationships.base_token.data.id.slice(7):'';
+ let now=data?Date.parse(data.trades.data[0].attributes.block_timestamp)+40000:Date.now();
+ const box=vm.createContext({document:{getElementById:id=>el[id],createElement:()=>({})},window:{addEventListener(){}},devicePixelRatio:1,URLSearchParams,AbortSignal,location:{search:'?mint='+address},Date:class extends Date{static now(){return now}},setTimeout(){},setInterval(){},WebSocket:class{},fetch:async url=>{
   if(!data)return new Promise(()=>{});
   let file=url.split('/').at(-1).split('?')[0];
-  assert(file==='products'||url.includes('/'+coin+'-USD/'));return {ok:true,json:async()=>data[file]};
+  assert(url.includes('/solana/'));return {ok:true,json:async()=>data[file]};
  }});
  const run=s=>vm.runInContext(s,box);run(code);await new Promise(r=>setImmediate(r));
- if(!data)run('synced=true;quote={time:Date.now(),p:50,id:1};price=50;opening=49;dateKey=dayKey(Date.now());tape=Array(490).fill(quote)');
+ if(!data)run('synced=true;lastSuccess=Date.now();coverage=-Infinity;quote={time:feedNow(),p:50,id:1};price=50;opening=49;dateKey=dayKey(feedNow());tape=Array(490).fill(quote)');
  run('update()');
- const count=data?data.trades.filter(t=>Date.parse(t.time)>now-300000).length:490;
- assert.equal(run('tape.length'),count);
+ if(data){
+  const count=data.trades.data.filter(x=>{const t=Date.parse(x.attributes.block_timestamp);return t>now-360000&&t<=now-60000}).length;
+  assert.equal(run('tape.length'),count);
+  assert(run('opening>0&&!active&&price>0&&mint===document.getElementById("coin").value'));
+  assert.equal(run('ready()'),prefix==='p');
+  const total=run('seq');
+  await run('nextPoll=0;poll()');assert.equal(run('seq'),total);
+  if(prefix==='p'){
+   el.play.onclick();assert(run('active'));
+   now+=2000;run('update()');assert(run('active'));
+   run('stopForGap()');assert(run('paused'));
+  }
+  console.log(run('venue'),count,'swaps,',el.status.textContent,el.note.textContent);
+  return
+ }
+ const count=490;
+  assert.equal(run('tape.length'),count);
  assert(run('ready()&&!active&&!position&&cap===10&&units===0'));
  el.sell.onclick();el.play.onclick();
  assert(run('active&&dir===-1&&!units'));
@@ -34,6 +47,6 @@ async function test(coin){
  run('reset();$("watch").checked=true;$("fee").value=0.1;manual(1);$("play").onclick();manual(-1)');
  assert(run('units===0&&Math.abs(cap+fees-10)<1e-8&&fees>0'));
  now+=31000;run('update()');assert(run('paused&&!active'));
- console.log(coin,count,'trades: checks passed');
+ console.log('Window mechanics passed');
 }
-(async()=>{for(let coin of ['SOL','DOGE'])await test(coin)})()
+(async()=>{await test(null);if(process.env.WG_DATA){await test('p');await test('r');await test('')}})()

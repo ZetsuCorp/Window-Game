@@ -1,47 +1,139 @@
 'use strict';
 const $=id=>document.getElementById(id),put=(id,s,c)=>{let e=$(id);e.textContent=s;if(c!==undefined)e.className=c},col=n=>n>0?'g':n<0?'r':'y',money=n=>(n<0?'−':n>0?'+':'')+'$'+Math.abs(n).toFixed(4),pct=n=>(n>0?'+':'')+n.toFixed(3)+'%',side=d=>d===1?'BUY':'SELL',clock=t=>Math.floor(t/60).toString().padStart(2,'0')+':'+Math.floor(t%60).toString().padStart(2,'0');
-const products='https://api.exchange.coinbase.com/products';
-const symbol=(new URLSearchParams(location.search).get('coin')||'SOL').trim().toUpperCase();
-const coin=/^[A-Z0-9]{1,25}$/.test(symbol)?symbol:'SOL', pair=coin+'-USD';
-const api=products+'/'+pair+'/',zone='America/Detroit',dayKey=t=>new Date(t).toLocaleDateString('en-US',{timeZone:zone});
-let quote=null,opening=0,dateKey='',series=[],daily=[],moves=[],price=0,delta=0,source='',ws,fetching=false,historyBusy=false,historyStamp=0;
+const api='https://api.geckoterminal.com/api/v2/networks/solana/',zone='America/Detroit',dayKey=t=>new Date(t).toLocaleDateString('en-US',{timeZone:zone});
+const mint=(new URLSearchParams(location.search).get('mint')||'').trim();
+let coin='Token',pool='',leg='',venue='',feedNote='Paste a Solana mint address and press Load.',historyNote='',historyRetry=0;
+let quote=null,opening=0,dateKey='',series=[],daily=[],moves=[],price=0,delta=0,fetching=false,historyBusy=false,historyStamp=0;
+// Pace cached swap batches by their original timestamps. The round timer still uses wall time.
+const feedNow=()=>Date.now()-60000;
+let queue=[],tail=null,coverage=Infinity,seq=0,nextPoll=0,lastSuccess=0;
+function validMint(s){
+ if(!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(s))return false;
+ let n=0n;
+ for(const c of s)n=n*58n+BigInt('123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz'.indexOf(c));
+ return s.match(/^1*/)[0].length+(n?Math.ceil(n.toString(16).length/2):0)===32
+}
+async function request(path){
+ const r=await fetch(api+path,{cache:'no-store',signal:AbortSignal.timeout(12000)});
+ if(!r.ok)throw Error(r.status===429?'Solana feed rate limited':'Solana data unavailable');
+ return r.json()
+}
+function normalize(row){
+ const a=row.attributes,time=Date.parse(a.block_timestamp);
+ const p=Number(a.from_token_address===mint?a.price_from_in_usd:a.to_token_address===mint?a.price_to_in_usd:0);
+ if(!row.id||!Number.isFinite(time)||time>Date.now()+5000||!Number.isFinite(p)||p<=0)throw Error('Incomplete trade record');
+ return {key:row.id,time,p}
+}
+function ingest(data){
+ if(!data.length)throw Error('No recent swaps');
+ const seen=new Set();
+ const batch=data.map(normalize).reverse().sort((a,b)=>a.time-b.time).filter(q=>!seen.has(q.key)&&seen.add(q.key));
+ if(tail&&batch.at(-1).time<tail.time)return;
+ let end=tail?batch.findIndex(q=>q.key===tail.key):-1;
+ if(end<0){
+  if(tail)stopForGap();
+  synced=false;quote=null;queue=[];tape=[];series=[];moves=[];price=delta=0;
+  coverage=data.length<300?-Infinity:batch[0].time;
+ }
+ for(const q of batch.slice(end+1)){q.id=++seq;queue.push(q)}
+ tail=batch.at(-1);lastSuccess=Date.now();feedNote='';
+ drain()
+}
+function drain(){
+ const now=feedNow();
+ while(queue.length&&queue[0].time<=now){
+  const q=queue.shift();
+  if(quote)accept(q);
+  else {quote=q;price=q.p;series=[price];tape.push(q)}
+ }
+ prune(now);
+ synced=!!quote&&coverage<=now-300000;
+}
+async function poll(){
+ if(!pool||fetching||Date.now()<nextPoll)return;
+ fetching=true;nextPoll=Date.now()+10000;
+ try{ingest((await request('pools/'+pool+'/trades')).data)}
+ catch(e){feedNote=e.message+' · Retrying automatically.';nextPoll=Date.now()+(e.message.includes('limited')?30000:10000)}
+ finally{fetching=false}
+}
+async function historyData(){
+ if(!pool||historyBusy||Date.now()<historyRetry)return;
+ historyBusy=true;historyRetry=Date.now()+30000;
+ try{
+  const suffix=leg==='quote'?'&token=quote':'';
+  const r=await request('pools/'+pool+'/ohlcv/minute?aggregate=5&limit=300'+suffix);
+  const now=feedNow(),key=dayKey(now);
+  const a=r.data.attributes.ohlcv_list.filter(x=>x[0]*1000<=now&&dayKey(x[0]*1000)===key&&+x[1]>0&&+x[4]>0).sort((a,b)=>a[0]-b[0]);
+  if(!a.length)throw Error('No trades today');
+  opening=+a[0][1];daily=[opening,...a.filter(x=>(x[0]+300)*1000<=now).map(x=>+x[4])];
+  dateKey=key;historyStamp=Date.now();historyNote=''
+ }catch(e){historyNote=e.message+' · Retrying day snapshot.'}finally{historyBusy=false}
+}
+function feedStatus(){
+ if(!pool||feedNote)return feedNote;
+ if(!tail)return 'Fetching individual swaps…';
+ if(!quote&&coverage===-Infinity)return 'Buffering the first swaps…';
+ if(!synced)return 'Collecting five minutes of swaps · '+Math.max(1,Math.ceil((coverage+300000-feedNow())/1000))+'s remaining';
+ if(!live())return 'Waiting for fresh swaps. Scoring paused.';
+ return historyNote||'Loading today’s opening price…'
+}
+async function resolveMint(){
+ try{
+  const r=await request('tokens/'+mint+'/pools?include=base_token,quote_token');
+  const id='solana_'+mint,sideOf=x=>['base','quote'].find(k=>x.relationships[k+'_token'].data.id===id);
+  const x=r.data.find(x=>sideOf(x)&&validMint(x.attributes.address));
+  if(!x){feedNote='No indexed Solana pool for this mint. Check the address.';return}
+  const t=r.included?.find(x=>x.id===id)?.attributes||{},a=x.attributes;
+  coin=t.symbol||mint.slice(0,6);venue=x.relationships.dex.data.id;leg=sideOf(x);pool=a.address;
+  document.title='The Window Game · '+coin;
+  put('market',coin+' / USD');put('pairName',a.name);put('footPair',coin+' · Solana');
+  put('selection',[t.name||coin,a.name,venue,'Solana'].join(' · '));
+  const liquidity=Number(a.reserve_in_usd),usd=Number(a[leg+'_token_price_usd']);
+  put('poolInfo',[usd>0?'Pool quote $'+fmt(usd):'',liquidity>0?'Liquidity $'+Math.round(liquidity).toLocaleString('en-US'):''].filter(Boolean).join(' · '));
+  $('tradesLink').href='https://www.geckoterminal.com/solana/pools/'+pool;
+  if(/^https:\/\//i.test(t.image_url)){const img=$('logo');img.onload=()=>img.hidden=false;img.src=t.image_url}
+  feedNote='';poll();historyData()
+ }catch{feedNote='Unable to look up this mint. Retrying automatically.';setTimeout(resolveMint,30000)}
+}
+function marketSetup(){
+ $('coin').value=mint;
+ $('selectCoin').onsubmit=e=>{
+  e.preventDefault();const code=$('coin').value.trim();
+  if(!validMint(code)){put('inputError','Enter a valid Solana mint address.');return}
+  put('inputError','');
+  if(code===mint&&pool)return;
+  if((position||rows.length)&&!confirm('Load another token and reset this paper window?')){$('coin').value=mint;return}
+  location.search='?mint='+encodeURIComponent(code)
+ };
+ if(validMint(mint)){feedNote='Looking up this Solana mint…';resolveMint()}
+ else if(mint)feedNote='Invalid Solana mint address.'
+}
 let units=0,paid=0;
 let cap,rows,active,over,position,elapsed,total,fees,switches,realized,first,entry,stake,dir,why,note,pick,paused;
 function reset(){
  units=paid=0;cap=10;rows=[];active=over=position=paused=false;elapsed=total=fees=switches=realized=entry=stake=dir=pick=0;carry=0;block=null;decision="";
  why='';note='Waiting for a live quote and today’s opening price.';render()
 }
-let tape=[],pending=new Map(),synced=false,expected=0,carry=0,block=null,decision='',lastContact=0,lastPoll=0,gameId=0;
+let tape=[],synced=false,carry=0,block=null,decision='',gameId=0;
 function prune(now){
  let i=0;while(i<tape.length&&tape[i].time<=now-300000)i++;
  if(i)tape.splice(0,i)
 }
-const live=()=>synced&&quote&&Date.now()-quote.time<30000&&quote.time<=Date.now()+5000;
-const ready=()=>live()&&tape.length>0&&opening>0&&dateKey===dayKey(Date.now());
-function normalize(r){
- const id=Number(r.trade_id),time=Date.parse(r.time),p=Number(r.price);
- return Number.isSafeInteger(id)&&id>0&&Number.isFinite(time)&&time<=Date.now()+5000&&p>0&&Number.isFinite(p)?{id,time,p}:null
-}
+const live=()=>synced&&quote&&Date.now()-lastSuccess<30000&&feedNow()-quote.time<30000&&quote.time<=feedNow();
+const ready=()=>live()&&tape.length>0&&opening>0&&dateKey===dayKey(feedNow());
 function setBlock(){
- prune(Date.now());
+ prune(feedNow());
  const raw=tape.length+carry,size=Math.max(1,Math.round(raw/20));
  block={start:price,size,up:0,down:0,flat:0,n:0,remainder:raw<20?0:raw-size*20}
 }
 function stopForGap(){
  if(active){active=false;paused=true;note='Feed interrupted. Resume when the trade count is complete.'}
 }
-function receive(q,s){
- if(!q||q.id<=(quote?.id||0))return;
- if(!synced||q.id!==quote.id+1){
-  pending.set(q.id,q);expected=Math.max(expected,q.id);poll();return
- }
- accept(q,s)
-}
-function accept(q,s){
+function accept(q){
  if(active&&(q.time-quote.time>=30000||Date.now()-wall>15000||!opening||dateKey!==dayKey(q.time)))stopForGap();
  const m=Math.sign(q.p-quote.p);
  delta=(q.p/quote.p-1)*100;
- tape.push(q);prune(q.time);quote=q;price=q.p;source=s;
+ tape.push(q);prune(q.time);quote=q;price=q.p;
  moves.push(m);moves=moves.slice(-12);series.push(price);series=series.slice(-85);
  if(active&&position&&q.id>gameId){
   gameId=q.id;
@@ -49,69 +141,6 @@ function accept(q,s){
   block.n++;block[m>0?'up':m<0?'down':'flat']++;
   watch()
  }
-}
-async function request(path){
- const r=await fetch(api+path,{cache:'no-store',signal:AbortSignal.timeout(10000)});
- if(!r.ok)throw Error(r.status);return r.json()
-}
-async function poll(){
- if(fetching||Date.now()-lastPoll<1200)return;
- fetching=true;lastPoll=Date.now();
- try{
-  let list=[],cursor=0;
-  const until=Date.now()-300000;
-  do{
-   const batch=(await request('trades?limit=1000'+(cursor?'&after='+cursor:''))).map(normalize).filter(Boolean);
-   if(!batch.length)throw Error('No trades');
-   const oldest=batch.at(-1);
-   if(cursor&&oldest.id>=cursor)throw Error('History gap');
-   list.push(...batch);cursor=oldest.id;
-   if((synced&&cursor<=quote.id+1)||oldest.time<=until)break;
-  }while(true);
-  const records=new Map(list.map(q=>[q.id,q]));
-  for(const [id,q] of pending)records.set(id,q);
-  let all=Array.from(records.values()).sort((a,b)=>a.id-b.id);
-  if(!all.length||all.at(-1).time<Date.now()-30000&&(!quote||quote.time<Date.now()-30000))throw Error('Stale history');
-  if(!synced||all[0].id>quote.id+1){
-   stopForGap();
-   if(all[0].time>until||all.some((q,i)=>i&&q.id!==all[i-1].id+1))throw Error('History gap');
-   tape=all;quote=all.at(-1);price=quote.p;source='REST';synced=true;
-   moves=all.slice(-13).slice(1).map((q,i)=>Math.sign(q.p-all.slice(-13)[i].p));
-   series=all.slice(-85).map(q=>q.p);prune(Date.now())
-  }else{
-   for(const q of all){
-    if(q.id<=quote.id)continue;
-    if(q.id!==quote.id+1)throw Error('Missing trade');
-    accept(q,'REST')
-   }
-  }
-  for(const id of pending.keys())if(id<=quote.id)pending.delete(id)
- }catch{if(synced&&expected>quote.id)stopForGap()}
- finally{fetching=false}
-}
-function connect(){
- try{
- ws=new WebSocket('wss://ws-feed.exchange.coinbase.com');
- ws.onopen=()=>ws.send(JSON.stringify({type:'subscribe',product_ids:[pair],channels:['matches','heartbeat']}));
- ws.onmessage=e=>{
-  const m=JSON.parse(e.data);if(m.product_id!==pair)return;
-  lastContact=Date.now();
-  if(m.type==='heartbeat'){expected=Math.max(expected,Number(m.last_trade_id)||0);return}
-  if(m.type==='match'||m.type==='last_match')receive(normalize(m),'WebSocket')
- };
- ws.onclose=()=>setTimeout(connect,6000)
- }catch{setTimeout(connect,12000)}
-}
-async function historyData(){
- if(historyBusy)return;
- historyBusy=true;
- try{
- let now=Date.now(),key=dayKey(now),a=(await request('candles?granularity=300')).filter(r=>r[0]*1000<=Date.now()&&r[3]>0&&r[4]>0).sort((a,b)=>a[0]-b[0]);
- let today=a.filter(r=>dayKey(r[0]*1000)===key);
- if(!today.length||dayKey(a[0][0]*1000-1)===key||Date.now()-today.at(-1)[0]*1000>610000)throw Error('Incomplete day');
- opening=+today[0][3];dateKey=key;historyStamp=Date.now();daily=[opening,...today.map(r=>+r[4])];
- if(!series.length)series=a.slice(-55).map(r=>+r[4]);
- }catch{}finally{historyBusy=false}
 }
 function call(){return price>=opening?-1:1}
 function fmt(n){return n.toLocaleString('en-US',{useGrouping:false,maximumSignificantDigits:7,minimumSignificantDigits:5})}
@@ -186,7 +215,7 @@ $('reset').onclick=()=>{if(!position||confirm('Reset this paper window and clear
 function graph(id,a,mini){
  const c=$(id),g=c.getContext('2d'),w=c.clientWidth,h=c.clientHeight,k=devicePixelRatio||1;
  c.width=w*k;c.height=h*k;g.scale(k,k);g.font='11px system-ui';
- if(a.length<2){g.fillStyle='#af9cc8';g.fillText('Waiting for Coinbase history…',8,h/2);return}
+ if(a.length<2){g.fillStyle='#af9cc8';g.fillText('Waiting for pool history…',8,h/2);return}
  let aim=entry*(1+dir*.0025),v=[...a];if(!mini&&position)v.push(entry,aim);
  let lo=Math.min(...v),hi=Math.max(...v),pad=Math.max(hi*.00001,(hi-lo)*.1);lo-=pad;hi+=pad;
  let right=w-(mini?6:Math.min(w*.38,93)),X=i=>5+(right-5)*i/(a.length-1),Y=p=>6+(h-14)*(hi-p)/(hi-lo);
@@ -202,10 +231,10 @@ function graph(id,a,mini){
 }
 function render(){
  const ok=ready(),n=rows.length,d=position?dir:pick||(ok?call():0),p=position?dir*(price-entry)/entry:0,f=units?units*price-stake:0,e=cap+f-10;
- put('status',live()?'● Coinbase · '+source+' live':quote?'Feed stale · scoring stopped':'Connecting to Coinbase…','tag '+(live()?'g':'y'));
+ put('status',live()?'● Solana · 60s delay':!mint?'Solana':pool?'Solana · Waiting':'Solana · Mint lookup','tag '+(live()?'g':'y'));
  put('balance','$'+(cap+f).toFixed(4));put('earned',money(e),'big '+col(e));put('rounds',n+' / 20');put('wins',rows.filter(r=>r.net>0).length+' profitable');put('total',clock(total));
  put('price',price?'$'+fmt(price):quote?'$'+fmt(quote.p):'—');put('change',price?pct(delta):'—','big '+col(delta));
- put('stamp',quote?'Latest trade #'+quote.id+' · '+new Date(quote.time).toLocaleTimeString('en-US',{timeZone:zone})+' ET':'Waiting for a timestamped trade');
+ put('stamp',quote?'Latest swap · '+new Date(quote.time).toLocaleTimeString('en-US',{timeZone:zone})+' ET':'Waiting for a timestamped trade');
  put('open',opening?'Detroit open $'+fmt(opening):'Waiting for Detroit day open');
  put('dayMove',price&&opening?pct((price/opening-1)*100):'—',col(price-opening));put('target',position?(dir===1?'Goal $':'Reentry $')+fmt(entry*(1+dir*.0025)):'—');
  put('round',over?'FINISHED':'ROUND '+String(n+1).padStart(2,'0'));
@@ -222,7 +251,7 @@ function render(){
  let net=over&&rows.length===20?rows.at(-1).net:realized+f;put('net',money(net),col(net));
  $('play').disabled=!ok||over;$('buy').disabled=$('sell').disabled=!ok||over||paused;
  put('play',active?'Ⅱ Pause':paused?'▶ Resume':'▶ Play');
- put('mode',!ok?'Scoring locked until the quote and day open are available.':'Individual '+coin+'/USD trades · Paper positions only.');
+ put('mode',!ok?feedStatus():'Individual '+coin+'/USD trades · Paper positions only.');
  $('moves').innerHTML=Array.from({length:12},(_,i)=>{let m=moves[i];return '<span class="tile '+(m?col(m):'')+'">'+(m?m>0?'↑':'↓':m===0?'–':'·')+'</span>'}).join('');
  const b=block||{up:0,down:0,flat:0,n:0,size:0};
  put('rolling',synced?tape.length.toLocaleString():'—');
@@ -236,39 +265,19 @@ function render(){
  $('slots').innerHTML=Array.from({length:20},(_,i)=>{let r=rows[i];return '<div class="tile '+(r?col(r.net):i===n?'v':'')+'">'+(r?r.net>0?'✓':'×':i+1)+'</div>'}).join('');
  put('complete',n+' / 20 complete');put('fast',rows.filter(r=>r.t<=300).length+' within five minutes');
  $('earnbar').style.width=Math.min(100,Math.max(0,e*200))+'%';put('fees','Fees $'+fees.toFixed(4));
- put('note',over?note:!ok?'Waiting for fresh Coinbase data. Scoring is stopped. Retrying automatically.':!position&&!pick?'Ready. Press Play to start the watcher or choose your opening move.':note);
+ put('note',over?note:!ok?feedStatus():!position&&!pick?'Ready. Press Play to start the watcher or choose your opening move.':note);
  $('hist').innerHTML=rows.slice().reverse().map((r,i)=>'<tr><td>'+(n-i)+'</td><td>'+(r.first<0?'USD':side(r.first))+'</td><td>'+'SELL'+'</td><td>'+r.sw+'</td><td>'+clock(r.t)+'</td><td class="'+col(r.net)+'">'+money(r.net)+'</td></tr>').join('')||'<tr><td colspan="6">No completed rounds yet</td></tr>';
  graph('chart',series,false);graph('day',price?[...daily,price]:daily,true)
 }
 let wall=Date.now();
 function update(){
- let now=Date.now();prune(now);
- if(!synced||expected>quote.id||now-lastContact>4500&&now-lastPoll>3000||!live())poll();
+ let now=Date.now();drain();poll();
  let ok=!!ready();
  if(active&&(!ok||now-wall>15000)){active=false;paused=true;note='Feed interrupted. Press Resume to continue from your entry.'}
  if(active){let seconds=Math.max(0,(now-wall)/1000);elapsed+=seconds;total+=seconds}
  wall=now;
- if(!historyBusy&&(now-historyStamp>300000||dateKey!==dayKey(now))&&now-lastHistoryTry>12000){lastHistoryTry=now;historyData()}
+ if(!historyBusy&&(now-historyStamp>300000||dateKey!==dayKey(feedNow()))&&now-lastHistoryTry>12000){lastHistoryTry=now;historyData()}
  render()
 }
 let lastHistoryTry=Date.now();
-function marketSetup(){
- document.title='The Window Game · '+pair;
- put('market','Coinbase · '+coin+' / USD');put('pairName',pair);put('footPair',coin+' · USD');
- $('tradesLink').href=api+'trades?limit=1000';
- $('coin').value=coin;
- $('selectCoin').onsubmit=e=>{
-  e.preventDefault();
-  const code=$('coin').value.trim().toUpperCase().replace(/[-/]USD$/,'');
-  if(!/^[A-Z0-9]{1,25}$/.test(code)){put('selection','Enter a USD market symbol.');return}
-  if(code===coin){$('coin').value=coin;return}
-  if((position||rows.length)&&!confirm('Load '+code+' and reset this paper window?')){$('coin').value=coin;return}
-  location.search='?coin='+encodeURIComponent(code)
- };
- fetch(products,{signal:AbortSignal.timeout(12000)}).then(r=>r.json()).then(list=>{
-  const names=list.filter(x=>x.quote_currency==='USD'&&x.status==='online'&&!x.trading_disabled&&!x.cancel_only).map(x=>x.base_currency).sort();
-  for(const name of names){let option=document.createElement('option');option.value=name;$('coins').append(option)}
-  put('selection',names.includes(coin)?names.length+' live USD markets · load a coin, then press Play.':'This symbol is missing from Coinbase’s active USD list. Choose another coin.')
- }).catch(()=>put('selection','Enter a Coinbase symbol directly.'))
-}
-marketSetup();reset();connect();poll();historyData();setInterval(update,1000);window.addEventListener('resize',render);
+marketSetup();reset();setInterval(update,1000);window.addEventListener('resize',render);
