@@ -4,7 +4,7 @@ const ctx=new Proxy({createLinearGradient:()=>({addColorStop(){}})},{get:(o,k)=>
 async function test(prefix){
  const el={};for(let [,id] of html.matchAll(/id="([^"]+)"/g))el[id]={style:{},append(){},value:0,checked:true,getContext:()=>ctx,clientWidth:300,clientHeight:160};
  const read=name=>JSON.parse(fs.readFileSync(prefix+name));
- const data=prefix===null?null:{pools:read('pools'),trades:read('trades'),minute:read('minute')};
+ const data=prefix===null||prefix==='collector'?null:{pools:read('pools'),trades:read('trades'),minute:read('minute')};
  const address=data?data.pools.data[0].relationships.base_token.data.id.slice(7):'';
  let now=data?Date.parse(data.trades.data[0].attributes.block_timestamp)+40000:Date.now();
  const box=vm.createContext({document:{getElementById:id=>el[id],createElement:()=>({})},window:{addEventListener(){}},devicePixelRatio:1,URLSearchParams,AbortSignal,location:{search:'?mint='+address},Date:class extends Date{static now(){return now}},setTimeout(){},setInterval(){},WebSocket:class{},fetch:async url=>{
@@ -13,6 +13,41 @@ async function test(prefix){
   assert(url.includes('/solana/'));return {ok:true,json:async()=>data[file]};
  }});
  const run=s=>vm.runInContext(s,box);run(code);await new Promise(r=>setImmediate(r));
+ if(prefix==='collector'){
+  now=Date.parse('2026-12-23T17:30:00Z');
+  const origin=now-60000;
+  const row=(id,t)=>({id:String(id),attributes:{block_timestamp:new Date(origin+t).toISOString(),from_token_address:'',price_from_in_usd:1,volume_in_usd:1}});
+  function send(data){box.batch=data;run('ingest(batch)')}
+  const page=(i)=>Array.from({length:300},(_,j)=>row(i*300+j,i*10000-j*10));
+  run('opening=1;dateKey=dayKey(feedNow());update()');
+  send(page(0));
+  const start=run('coverage');
+  assert.equal(run('tape.length'),300);
+  send(page(0));assert.equal(run('seq'),300);
+  // Tail 0 is missing, but other IDs still overlap.
+  send([row('next',100),...page(0).slice(1)]);
+  assert(run('coverage===quote.time-2990&&!partialHistory()'));
+  now+=10000;send(page(1));
+  assert(run('partialHistory()&&tape.length===601'));
+  const seq=run('seq');
+  send([page(1).at(-1),row('late',4000),row('next',100)]);
+  assert(run('!partialHistory()&&tape.length===602&&quote.key==="300"'));
+  assert.equal(run('seq'),seq);
+  for(let i=2;i<=30;i++){
+   now+=10000;send(page(i));run('update()');
+   assert.equal(run('coverage'),start);
+   if(i<30)assert(!run('ready()'))
+  }
+  assert(run('ready()&&partialHistory()&&tape.length===9002&&!active'));
+  assert.equal(el.play.disabled,false);
+  el.play.onclick();assert(run('active'));
+  now+=10000;send(page(31));run('update()');
+  assert(run('active&&roundSwaps===300&&tape.length===9000'));
+  send(page(30));assert(run('roundSwaps===300&&tape.length===9000'));
+  assert(run('segments.reduce((sum,x)=>sum+x.ids.size,0)===9000'));
+  console.log('Collector passed: 31 disjoint pages, deduplication, late backfill, Play and active round');
+  return
+ }
  if(!data)run('synced=true;lastSuccess=Date.now();coverage=-Infinity;quote={time:feedNow(),p:50,id:1};price=50;opening=49;dateKey=dayKey(feedNow());tape=Array(490).fill({...quote,flow:0})');
  run('update()');
  if(data){
@@ -116,4 +151,4 @@ async function test(prefix){
  now+=31000;run('update()');assert(run('paused&&!active'));
  console.log('Window mechanics passed');
 }
-(async()=>{await test(null);if(process.env.WG_DATA){await test('p');await test('r');await test('')}})()
+(async()=>{await test(null);await test("collector");if(process.env.WG_DATA){await test('p');await test('r');await test('')}})()

@@ -26,25 +26,65 @@ function normalize(row){
  const flow=Number.isFinite(usd)&&usd>0?(a.to_token_address===mint?usd:-usd):0;
  return {key:row.id,time,p,flow}
 }
+// A response can omit the last ID or arrive out of order. Join batches by
+// any shared swap, retaining disconnected batches until they overlap or age out.
+let segments=[];
+function linkBatch(batch,cutoff){
+ const ids=new Set(batch.map(q=>q.key)),keep=[];
+ let first=batch[0].time,last=batch.at(-1).time;
+ for(const part of segments){
+  if(part.last<=cutoff)continue;
+  if(!batch.some(q=>part.ids.has(q.key))){keep.push(part);continue}
+  first=Math.min(first,part.first);last=Math.max(last,part.last);
+  for(const id of part.ids)ids.add(id)
+ }
+ segments=[...keep,{ids,first,last}].sort((a,b)=>a.first-b.first)
+}
+function partialHistory(){
+ const now=feedNow();
+ return segments.filter(s=>s.last>now-300000&&s.first<=now).length>1
+}
 function ingest(data){
  if(!data.length)throw Error('No recent swaps');
- const seen=new Set();
+ const seen=new Set(),now=feedNow(),cutoff=now-300000;
  const batch=data.map(normalize).reverse().sort((a,b)=>a.time-b.time).filter(q=>!seen.has(q.key)&&seen.add(q.key));
- if(tail&&batch.at(-1).time<tail.time)return;
- let end=tail?batch.findIndex(q=>q.key===tail.key):-1;
- if(end<0){
-  if(tail)stopForGap();
-  synced=false;quote=null;queue=[];tape=[];series=[];moves=[];price=delta=0;
-  coverage=data.length<300?-Infinity:batch[0].time;
+ const newest=batch.at(-1);
+ // The startup clock can only advance. A later page never resets its origin.
+ if(!tail)coverage=data.length<300?-Infinity:batch[0].time;
+ else coverage=Math.min(coverage,batch[0].time);
+ if(!tail||newest.time>=tail.time){
+  tail=newest;lastSuccess=Date.now();feedNote=''
  }
- for(const q of batch.slice(end+1)){q.id=++seq;queue.push(q)}
- tail=batch.at(-1);lastSuccess=Date.now();feedNote='';
- drain()
+ const inRange=batch.filter(q=>q.time>cutoff);
+ if(inRange.length){
+  linkBatch(inRange,cutoff);
+  const known=new Set([...tape,...queue].map(q=>q.key));
+  let recovered=false,queued=false;
+  for(const q of inRange){
+   if(known.has(q.key))continue;
+   // Backfill statistics only. Never replay a late swap as a fresh decision.
+   if(quote&&q.time<=quote.time){
+    tape.push(q);recovered=true
+   }else{queue.push(q);queued=true}
+  }
+  if(recovered){
+   tape.sort((a,b)=>a.time-b.time||(a===quote?1:b===quote?-1:0));
+   series=tape.slice(-85).map(q=>q.p);
+   moves=tape.slice(-13).slice(1).map((q,i)=>Math.sign(q.p-tape.slice(-13)[i].p))
+  }
+  if(queued)queue.sort((a,b)=>a.time-b.time)
+ }
+ drain();
+ // Bound ID retention to the rolling five minutes plus the delayed queue.
+ const retained=new Set([...tape,...queue].map(q=>q.key));
+ for(const part of segments)for(const key of part.ids)if(!retained.has(key))part.ids.delete(key);
+ segments=segments.filter(part=>part.ids.size)
 }
 function drain(){
  const now=feedNow();
  while(queue.length&&queue[0].time<=now){
   const q=queue.shift();
+  q.id=++seq;
   if(quote)accept(q);
   else {quote=q;price=q.p;series=[price];tape.push(q)}
  }
@@ -74,7 +114,7 @@ async function historyData(){
 function feedStatus(){
  if(!pool||feedNote)return feedNote;
  if(!tail)return 'Fetching individual swaps…';
- if(!quote&&coverage===-Infinity)return 'Buffering the first swaps…';
+ if(!quote&&(coverage===-Infinity||coverage>feedNow()))return 'Buffering the first swaps…';
  if(!synced)return 'Collecting five minutes of swaps · '+Math.max(1,Math.ceil((coverage+300000-feedNow())/1000))+'s remaining';
  if(!live())return 'Waiting for fresh swaps. Scoring paused.';
  return historyNote||'Loading today’s opening price…'
@@ -159,7 +199,7 @@ function record(event,reason,extra={}){
  velocity_pct_s:evidence?.speed??'',velocity_change:evidence?.acceleration??'',
  reversal_distance_usd:evidence?.back??'',mean_step_usd:evidence?.step??'',
  direction:dir===1?'BUY':'USD',day_open:opening,quote_usd:price,entry_usd:entry,
- five_min_at_interval_start:blockVolume,interval_size:b.size,interval_count:b.n,
+ partial_history:partialHistory(),five_min_at_interval_start:blockVolume,interval_size:b.size,interval_count:b.n,
  up:b.up,down:b.down,flat:b.flat,interval_start:b.start,fee_pct:feeRate()*100,
  fees_total:fees,units,cash:cap-stake,open_pnl:mark,balance:cap+mark,
  move_pct:entry?dir*(price-entry)/entry*100:0,above_target_usd:0,
@@ -245,7 +285,7 @@ function setBlock(){
  block={start:price,size,up:0,down:0,flat:0,n:0,remainder:raw<20?0:raw-size*20}
 }
 function stopForGap(){
- if(active){active=false;paused=true;observe('Pause','Feed gap');note='Feed interrupted. Resume when the trade count is complete.'}
+ if(active){active=false;paused=true;observe('Pause','Feed gap');note='Feed interrupted. Resume when fresh swaps are available.'}
 }
 function accept(q){
  if(active&&(q.time-quote.time>=30000||Date.now()-wall>15000||!opening||dateKey!==dayKey(q.time)))stopForGap();
@@ -436,7 +476,8 @@ function render(){
  put('mode',!ok?feedStatus():'Individual '+coin+'/USD trades · Paper positions only.');
  $('moves').innerHTML=Array.from({length:12},(_,i)=>{let m=moves[i];return '<span class="tile '+(m?col(m):'')+'">'+(m?m>0?'↑':'↓':m===0?'–':'·')+'</span>'}).join('');
  const b=block||{up:0,down:0,flat:0,n:0,size:0};
- put('rolling',synced?tape.length.toLocaleString():'—');
+ put('rolling',tail||synced?tape.length.toLocaleString():'—');
+ put('historyWarning',partialHistory()?'Feed gap · Only received swaps count toward the interval.':'');
  put('ratio',synced?(tape.length/20).toFixed(2):'—');
  put('interval',block?b.n+' / '+b.size:'—');
  put('counts',b.up+' ↑   '+b.down+' ↓   '+b.flat+' flat');
