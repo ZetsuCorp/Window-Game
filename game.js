@@ -90,6 +90,7 @@ function drain(){
  }
  prune(now);
  synced=!!quote&&coverage<=now-300000;
+ if(recovering)recoverFeed();
 }
 async function poll(){
  if(!pool||fetching||Date.now()<nextPoll)return;
@@ -218,7 +219,7 @@ function summaryLine(){
 }
 function snapshot(){
  const events=journal.slice(),stamp=new Date(Date.now()).toISOString();
- if(position)events.push(record('Snapshot',paused?'Paused':'In progress'));
+ if(position)events.push(record('Snapshot',recovering?'Waiting for feed':paused?'Paused':'In progress'));
  return {events,stamp}
 }
 function csvCell(x){
@@ -266,11 +267,13 @@ function exportReport(csv){
 $('report').onclick=()=>exportReport(false);
 $('csv').onclick=()=>exportReport(true);
 function reset(){
+ recovering=false;
  dir=0;startLeg();
  waiting=peakAt=0;reviewAt=300;journal=[];roundSwaps=0;startedAt='';blockVolume=0;
  units=paid=0;cap=10;rows=[];active=over=position=paused=false;elapsed=total=fees=switches=realized=entry=stake=dir=pick=0;carry=0;block=null;decision="";
  why='';note='Waiting for a live quote and today’s opening price.';render()
 }
+let recovering=false;
 let tape=[],synced=false,carry=0,block=null,decision='',gameId=0;
 function prune(now){
  let i=0;while(i<tape.length&&tape[i].time<=now-300000)i++;
@@ -285,7 +288,20 @@ function setBlock(){
  block={start:price,size,up:0,down:0,flat:0,n:0,remainder:raw<20?0:raw-size*20}
 }
 function stopForGap(){
- if(active){active=false;paused=true;observe('Pause','Feed gap');note='Feed interrupted. Resume when fresh swaps are available.'}
+ if(!active||!position||over||rows.length>=20)return;
+ active=false;paused=recovering=true;
+ observe('Pause','Feed gap');
+ note='Feed interrupted. Waiting for a fresh swap to continue automatically.'
+}
+function recoverFeed(){
+ // Only an unfinished job interrupted by the feed can restart itself.
+ if(!recovering||over||rows.length>=20||!position||!ready()||quote.id<=gameId)return;
+ recovering=paused=false;active=true;wall=Date.now();
+ setBlock();
+ note='Feed restored. Continuing round '+(rows.length+1)+'.';
+ observe('Resume','Automatic feed recovery');
+ // Score the recovery swap exactly once, including a drop during the gap.
+ processSwap(quote,Math.sign(delta))
 }
 function accept(q){
  if(active&&(q.time-quote.time>=30000||Date.now()-wall>15000||!opening||dateKey!==dayKey(q.time)))stopForGap();
@@ -293,14 +309,17 @@ function accept(q){
  delta=(q.p/quote.p-1)*100;
  tape.push(q);prune(q.time);quote=q;price=q.p;
  moves.push(m);moves=moves.slice(-12);series.push(price);series=series.slice(-85);
- if(active&&position&&q.id>gameId){
-  gameId=q.id;
-  if(!live()){stopForGap();return}
-  // Attribute each swap to its own instant inside the feed batch.
-  advanceClock(Math.min(Date.now(),q.time+feedDelay));
-  roundSwaps++;if(riding)rideTrades++;block.n++;block[m>0?'up':m<0?'down':'flat']++;
-  watch()
+ if(recovering)recoverFeed();
+ else if(active&&position&&q.id>gameId){
+  if(!ready()){stopForGap();return}
+  processSwap(q,m)
  }
+}
+function processSwap(q,m){
+ gameId=q.id;
+ advanceClock(Math.min(Date.now(),q.time+feedDelay));
+ roundSwaps++;if(riding)rideTrades++;block.n++;block[m>0?'up':m<0?'down':'flat']++;
+ watch()
 }
 function call(){return -1}
 function fmt(n){return n.toLocaleString('en-US',{useGrouping:false,maximumSignificantDigits:7,minimumSignificantDigits:5})}
@@ -344,6 +363,7 @@ function enterRide(reason){
  evidence=null;decision=reason;setBlock();note='BUY at $'+fmt(price)+' · RIDE'
 }
 function stopGame(){
+ recovering=false;
  active=position=false;over=true;note=(rows.length===20?'Window complete':'Paper balance exhausted')+' · '+rows.filter(r=>r.net>0).length+' profitable rounds · '+rows.reduce((a,r)=>a+r.sw,0)+' switches · '+clock(total)+' · '+money(cap-10)+' · '+goalText(cap-10)
 }
 // Only the paced tape is visible here. The provider queue contains later swaps.
@@ -418,8 +438,8 @@ function manual(d){
 }
 $('buy').onclick=()=>manual(1);$('sell').onclick=()=>manual(-1);
 $('play').onclick=()=>{
- if(active){advanceClock(Date.now());active=false;paused=true;observe('Pause','Manual pause');note='Paused. Your paper entry is held.'}
- else if(ready()&&!over){
+ if(active||recovering){advanceClock(Date.now());active=recovering=false;paused=true;observe('Pause','Manual pause');note='Paused. Your paper entry is held.'}
+ else if(ready()&&!over&&rows.length<20){
  price=quote.p;wall=Date.now();gameId=quote.id;active=true;paused=false;
  if(!position)begin();else{setBlock();observe('Resume','Fresh interval');note='Resumed at the latest quote.';watch()}
  }
@@ -454,9 +474,9 @@ function render(){
  put('open',opening?'Detroit open $'+fmt(opening):'Waiting for Detroit day open');
  put('dayMove',price&&opening?pct((price/opening-1)*100):'—',col(price-opening));put('target',position?(dir===1?'Goal $'+fmt(entry*1.0025):'High $'+fmt(high)):'—');
  put('round',over?'FINISHED':'ROUND '+String(n+1).padStart(2,'0'));
- put('side',over?'COMPLETE':watching()&&!pick&&ok?(position?phase():'WAIT'):d?(d===1?'↑ BUY':'↓ SELL'):'—','big '+col(d));
+ put('side',over?'COMPLETE':recovering?'FEED GAP':paused?'PAUSED':watching()&&!pick&&ok?(position?phase():'WAIT'):d?(d===1?'↑ BUY':'↓ SELL'):'—','big '+col(d));
 
- put('reason',over?'Window closed':position&&watching()?
+ put('reason',over?'Window closed':recovering?note:paused?'Manually paused':position&&watching()?
   (dir<0?(capturing?'CAPTURE · Low $'+fmt(low)+' · Waiting for rebound':'WAIT · Tracking high $'+fmt(high)):
   'RIDE · Peak $'+fmt(high)+' · Watching all five signals'):
   position?why:pick?'Manual opening choice':ok?(watching()?'Wait for a dip after Play':'Choose BUY manually'):'Waiting for today’s snapshot');
@@ -471,8 +491,8 @@ function render(){
  put('goalLabel',dir<0&&position?'Dip from high':'Movement toward goal');
  put('banked',money(cap-10),col(cap-10));put('float',money(f),col(f));put('realized',money(realized),col(realized));
  let net=over&&rows.length===20?rows.at(-1).net:realized+f;put('net',money(net),col(net));
- $('play').disabled=!ok||over;$('buy').disabled=$('sell').disabled=!ok||over||paused;
- put('play',active?'Ⅱ Pause':paused?'▶ Resume':'▶ Play');
+ $('play').disabled=over||(!ok&&!recovering);$('buy').disabled=$('sell').disabled=!ok||over||paused;
+ put('play',active||recovering?'Ⅱ Pause':paused?'▶ Resume':'▶ Play');
  put('mode',!ok?feedStatus():'Individual '+coin+'/USD trades · Paper positions only.');
  $('moves').innerHTML=Array.from({length:12},(_,i)=>{let m=moves[i];return '<span class="tile '+(m?col(m):'')+'">'+(m?m>0?'↑':'↓':m===0?'–':'·')+'</span>'}).join('');
  const b=block||{up:0,down:0,flat:0,n:0,size:0};
@@ -492,7 +512,7 @@ function render(){
  $('slots').innerHTML=Array.from({length:20},(_,i)=>{let r=rows[i];return '<div class="tile '+(r?col(r.net):i===n?'v':'')+'">'+(r?r.net>0?'✓':'×':i+1)+'</div>'}).join('');
  put('complete',n+' / 20 complete');put('fast',rows.filter(r=>r.t<=300).length+' rides within five minutes');
  $('earnbar').style.width=Math.min(100,Math.max(0,e*200))+'%';put('fees','Fees $'+fees.toFixed(4));
- put('note',over?note:!ok?feedStatus():!position&&!pick?'Ready. Press Play to start the watcher or choose your opening move.':note);
+ put('note',over||recovering?note:!ok?feedStatus():!position&&!pick?'Ready. Press Play to start the watcher or choose your opening move.':note);
  $('hist').innerHTML=rows.slice().reverse().map((r,i)=>'<tr><td>'+(n-i)+'</td><td>'+(r.first<0?'USD':side(r.first))+'</td><td>'+'SELL'+'</td><td>'+r.sw+'</td><td>'+clock(r.t)+'</td><td class="'+col(r.net)+'">'+money(r.net)+'</td></tr>').join('')||'<tr><td colspan="6">No completed rounds yet</td></tr>';
  graph('chart',series,false);graph('day',price?[...daily,price]:daily,true)
 }
@@ -506,7 +526,7 @@ function advanceClock(at){
 function update(){
  let now=Date.now();drain();poll();
  let ok=!!ready();
- if(active&&(!ok||now-wall>15000)){active=false;paused=true;observe('Pause','Feed interrupted');note='Feed interrupted. Press Resume to continue from your entry.'}
+ if(active&&(!ok||now-wall>15000))stopForGap();
  advanceClock(now);
  if(!historyBusy&&(now-historyStamp>300000||dateKey!==dayKey(feedNow()))&&now-lastHistoryTry>12000){lastHistoryTry=now;historyData()}
  render()

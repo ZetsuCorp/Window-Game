@@ -144,6 +144,40 @@ async function test(prefix){
  assert.equal(run("journal.filter(e=>e.event==='SELL').length"),20);
  assert(run("reportHTML().includes('20 / 20 closed') && reportCSV().includes('interval_size')"));
  assert(run('over&&rows.length===20&&Math.abs(cap-10*1.0025**20)<1e-8'));
+ // A feed pause must survive stale data, auto-resume, and evaluate the first
+ // eligible swap, even if it immediately closes the open position.
+ run('reset();$("watch").checked=true;$("play").onclick()');
+ for(let i=0;i<14;i++){
+  el.buy.onclick();swap(run('entry*1.003'),100)
+ }
+ el.buy.onclick();
+ const buyPrice=run('entry'),balance=run('cap');
+ assert(run('rows.length===14&&units>0'));
+ now+=31000;run('update()');
+ assert(run('recovering&&paused&&!active'));
+ swap(buyPrice*.95,-100);assert(run('recovering&&rows.length===14'));
+ run('lastSuccess=Date.now();update()');
+ assert(run("rows.length===15&&active&&!paused&&!recovering&&units===0&&journal.at(-3).reason==='Automatic feed recovery'"));
+ assert(Math.abs(run('cap')-balance*.95)<1e-8);
+ run('update();update()');assert(run('rows.length===15&&roundSwaps===0'));
+ // A gap detected on the arriving swap itself must not skip it.
+ el.buy.onclick();now+=31000;run('lastSuccess=Date.now()');
+ swap(run('entry*1.01'),100);assert(run('active&&rows.length===16'));
+ // No phantom resume on duplicate quotes or manual pauses.
+ now+=31000;run('update();lastSuccess=Date.now();update()');
+ assert(run('recovering&&!active'));
+ el.play.onclick();swap(run('price'),0);
+ assert(run('!recovering&&paused&&!active'));
+ el.play.onclick();assert(run('active'));
+ for(let i=16;i<20;i++){
+  el.buy.onclick();now+=31000;run('lastSuccess=Date.now()');swap(run('entry*1.003'),100)
+ }
+ assert(run('rows.length===20&&over&&!active&&!recovering'));
+ now+=31000;run('update();lastSuccess=Date.now()');swap(run('price'),0);
+ assert(run('over&&!active&&rows.length===20&&!position'));
+ run('reset();$("play").onclick();stopForGap();reset()');swap(run('price'),0);
+ assert(run('!active&&!recovering&&!position&&rows.length===0'));
+ console.log('Feed recovery passed: round 15, fresh price, manual pause, reset and round 20');
  run('reset();$("watch").checked=true;$("fee").value=0.1;manual(1);$("play").onclick();manual(-1)');
  assert(run('units===0&&Math.abs(cap+fees-10)<1e-8&&fees>0'));
  assert(run("journal.length===3 && Math.abs(journal[1].sale_net+fees)<1e-8"));
