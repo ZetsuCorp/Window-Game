@@ -42,11 +42,26 @@ async function test(prefix){
  run('block.n++;watch()');assert(run('dir===-1&&!units&&Math.abs(cap-9.99)<1e-8&&elapsed===80'));
  if(!data)assert.equal(run('block.size'),24);
  run('price=entry*.999;watch();render()');assert.equal(el.float.textContent,'$0.0000');
+ // A 3% swap sells at the observed price and the next buy uses all proceeds.
+ run('reset();manual(1);$("play").onclick();price=entry*1.03;watch()');
+ assert(run("Math.abs(cap-10.3)<1e-9 && journal[1].fill_usd===price && Math.abs(journal[1].above_target_usd-.275)<1e-9"));
+ run('if(dir<0)manual(1)');
+ assert(run('stake===cap&&stake>10'));
+ // A partial interval waits until five minutes. The switch preserves clock and losses.
+ run('reset();manual(1);$("play").onclick();elapsed=299;price=entry*.98;block.n=2;watch()');
+ assert(run('dir===1&&block.size===25'));
+ run('elapsed=300;watch()');
+ assert(run('dir===-1&&elapsed===300&&reviewAt===600&&Math.abs(cap-9.8)<1e-9&&switches===1'));
+ assert(run('Math.abs(journal.at(-1).goal_remaining-.7)<1e-9'));
+ run('price=entry*.996;watch();price=entry*1.01;watch()');
+ assert(run('Math.abs(rows[0].net+.102)<1e-9 && Math.abs(cap-9.898)<1e-9'));
+ run('reset();manual(1);$("play").onclick();elapsed=300;price=entry*1.001;block.n=1;watch()');
+ assert(run('dir===1&&switches===0&&reviewAt===600&&block.n===0'));
  run('reset();manual(1);$("play").onclick();$("watch").checked=false;for(let j=0;j<20;j++){if(dir<0)manual(1);price=entry*1.0025;watch()}render()');
- assert(run('rows.length===20&&over&&!active&&!units&&Math.abs(cap-10.5)<1e-8'));
+ assert(run('rows.length===20&&over&&!active&&!units&&Math.abs(cap-10*1.0025**20)<1e-8'));
  assert.equal(run("journal.filter(e=>e.event==='Target').length"),20);
  assert(run("reportHTML().includes('20 / 20 closed') && reportCSV().includes('interval_size')"));
- assert(run('over&&rows.length===20&&Math.abs(cap-10.5)<1e-8'));
+ assert(run('over&&rows.length===20&&Math.abs(cap-10*1.0025**20)<1e-8'));
  run('reset();$("watch").checked=true;$("fee").value=0.1;manual(1);$("play").onclick();manual(-1)');
  assert(run('units===0&&Math.abs(cap+fees-10)<1e-8&&fees>0'));
  assert(run("journal.length===2 && Math.abs(journal[1].sale_net+fees)<1e-8"));
