@@ -32,6 +32,18 @@ async function test(prefix){
   console.log(run('venue'),count,'swaps,',el.status.textContent,el.note.textContent);
   return
  }
+ // Check every answer vector independently of market inputs.
+ let resets=0;
+ for(let mask=0;mask<32;mask++){
+  const answers=[1,2,4,8,16].map(bit=>!!(mask&bit));
+  const result=run('scoreVotes(...'+JSON.stringify(answers)+')');
+  const votes=Number(answers[0])+Number(answers[1])+Number(answers[2])+Number(!answers[3])+Number(!answers[4]);
+  assert.equal(result.score,votes*20);
+  assert.equal(result.action,votes>=3?'RESET':'RIDE');
+  assert.deepEqual(Array.from(result.points),answers.map((x,i)=>x===(i<3)?20:0));
+  if(result.action==='RESET')resets++;
+ }
+ assert.equal(resets,16);console.log('32 combinations passed');
  const count=490;
   assert.equal(run('tape.length'),count);
  assert(run('ready()&&!active&&!position&&cap===10&&units===0'));
@@ -44,16 +56,28 @@ async function test(prefix){
  assert(run("capturing&&!units&&low===49.4&&dir===-1"));
  swap(49.2,-50);swap(49.8,500);
  assert(run("units>0&&entry===49.8&&rows.length===0&&switches===1"));
- swap(50.2,100);swap(51,100);swap(52,100);
- assert(run("riding&&high===52&&units>0&&!rows.length"));
- swap(51.99,-1);assert(run("riding&&units>0"));
- swap(51.5,-2000);
- assert(run("rows.length===1&&Math.abs(cap-10*51.5/49.8)<1e-9&&dir===-1&&!units"));
- assert(run("journal.find(e=>e.event==='SELL').fill_usd===51.5&&reportCSV().includes('velocity_change')"));
- swap(52,100);assert(run("!units&&!capturing"));
- // A late reversal below the threshold must report the loss.
- run('reset();manual(1);$("play").onclick()');swap(53,3000);swap(51,-7000);
- assert(run("rows[0].net<0&&dir===-1&&journal.find(e=>e.event==='SELL').above_target_usd===0"));
+ // Two negative completion votes plus the goal trigger exactly one reset.
+ swap(49.81,100);
+ assert(run("riding&&lastVote.score===40&&rows.length===0"));
+ swap(50.2,100);
+ assert(run("rows.length===1&&Math.abs(cap-10*50.2/49.8)<1e-9&&dir===-1&&!units"));
+ assert(run("journal.find(e=>e.event==='SELL').score_pct===60&&reportCSV().includes('velocity_complete_pct')"));
+ assert(run("reportHTML().includes('Watcher votes')&&reportHTML().includes('RESET')"));
+ el.buy.onclick();assert(run('stake===cap&&cap>10'));
+ // Distance contributes the third vote even if there is no volume signal.
+ swap(49.9,0);assert(run("rows.length===2&&journal.at(-2).distance_pct===20&&!units"));
+ // Twenty observed swaps must never substitute for twenty completed rounds.
+ run('reset();tape=Array(490).fill({...quote,flow:0});manual(1);$("play").onclick()');
+ for(let i=0;i<25;i++)swap(49.9,0);
+ assert(run('rideTrades===25&&lastVote.score===40&&rows.length===0'));
+ swap(50.5,100);assert(run('rows.length===1&&!units'));
+ for(let i=1;i<20;i++){
+  el.buy.onclick();swap(run('entry*1.003'),100);
+ }
+ assert(run('over&&!active&&!units&&rows.length===20'));
+ assert(run('journal.at(-1).completed_rounds===19&&journal.at(-1).score_pct===60'));
+ assert(run("journal.at(-1).time_complete_answer==='NO'&&journal.at(-1).velocity_complete_pct===20"));
+ assert(run("journal.filter(e=>e.event==='SELL').length===20"));
  // Small dip, rebound and downturn all remain below the 0.25% movement goal.
  run('reset();tape=Array(490).fill({...quote,flow:0});$("play").onclick()');
  const base=run('price');

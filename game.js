@@ -115,10 +115,43 @@ let cap,rows,active,over,position,elapsed,total,fees,switches,realized,first,ent
 // Observations only. No report action changes play or the swap queue.
 const goalText=net=>net>=.50?'Goal reached · '+money(net-.50)+' above goal':'$'+(.50-net).toFixed(4)+' to goal';
 let reviewAt=300,waiting=0,peakAt=0;
+const voteKeys=['goal','distance','downturn','time_complete','velocity_complete'];
+function scoreVotes(goal,far,down,timeComplete,velocityComplete){
+ const answers=[goal,far,down,timeComplete,velocityComplete];
+ const points=answers.map((yes,i)=>(i<3?yes:!yes)?20:0);
+ const score=points.reduce((sum,x)=>sum+x,0);
+ return {answers,points,score,action:score>50?'RESET':'RIDE'}
+}
+function voteFields(v){
+ const fields={};
+ voteKeys.forEach((key,i)=>{
+  fields[key+'_answer']=v?(v.answers[i]?'YES':'NO'):'';
+  fields[key+'_pct']=v?v.points[i]:''
+ });
+ return {...fields,score_pct:v?.score??'',decision:v?.action??''}
+}
+function voteTable(events,table){
+ const evaluations=events.filter(e=>e.decision);
+ if(!evaluations.length)return '';
+ return '<h2>Watcher votes</h2><p>Time and velocity each contribute 20% until 20 game rounds have closed. A score above 50% resets the position.</p><section>'+
+  table(['Round','Swap UTC','Goal','Distance','Downturn','Time','Velocity','Total','Decision'],
+   evaluations.map(e=>[e.round,e.swap_utc.slice(11,19),...voteKeys.map(k=>e[k+'_answer']+' '+e[k+'_pct']+'%'),e.score_pct+'%',e.decision]))+'</section>'
+}
+
+let rideTrades=0,lastVote=null;
+function evaluateRide(){
+ // The final sale completes round 20, so both inverted completion votes
+ // contribute during every active ride, including the final one.
+ const complete=rows.length>=20;
+ const reached=price>=entry*(1+.0025-1e-12);
+ const far=(high-price)/entry>=.0025-1e-12;
+ return scoreVotes(reached,far,!!evidence?.turned,complete,complete)
+}
 let journal=[],roundSwaps=0,startedAt='',blockVolume=0;
 function record(event,reason,extra={}){
  const b=block||{},mark=units?units*price-stake:0;
- return {round:rows.length+1,event,reason,recorded_utc:new Date(Date.now()).toISOString(),
+ return {round:rows.length+1,event,reason,ride_swaps:rideTrades,completed_rounds:rows.length,
+ ...voteFields(null),recorded_utc:new Date(Date.now()).toISOString(),
  swap_utc:quote?new Date(quote.time).toISOString():'',swap_id:quote?.key||'',round_clock_s:elapsed,wait_s:waiting,peak_at_s:peakAt,peak_net_usd:"",giveback_usd:"",peak_to_sale_s:"",
  window_clock_s:total,round_swaps:roundSwaps,switches,watcher:$('watch').checked,
  phase:phase(),capture_low_usd:'',capture_high_usd:'',high_usd:high,low_usd:low,sample_swaps:evidence?.n??0,
@@ -165,7 +198,7 @@ function reportHTML(){
  const {events,stamp}=snapshot(),s=reportStats();
  const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
  const table=(headers,data)=>'<table><thead><tr>'+headers.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+data.map(row=>'<tr>'+row.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
- const detail=events.filter(e=>e.event!=='Hold'||e.reason.startsWith('5 min'));
+ const detail=events.filter(e=>e.event!=='Vote'&&(e.event!=='Hold'||e.reason.startsWith('5 min')));
  const closed=rows.map((r,i)=>{
   const end=detail.find(e=>e.round===i+1&&e.event==='SELL');
   return [i+1,r.first===1?'BUY':'USD',clock(end.wait_s),clock(r.t),end.round_swaps,r.sw,pct(end.move_pct),money(end.above_target_usd),money(end.peak_net_usd),money(end.giveback_usd),end.peak_to_sale_s.toFixed(2)+'s',money(r.net),'$'+end.balance.toFixed(4)]
@@ -179,6 +212,7 @@ function reportHTML(){
  '<p>Starting balance $10.0000 · Current $'+(cap+mark).toFixed(4)+' · Fees $'+fees.toFixed(4)+' · '+s.sw+' switches in closed rounds · '+goalText(cap+mark-10)+'</p>'+
  (position?'<p>Round '+(rows.length+1)+' open · '+(dir===1?'BUY':'USD')+' · '+switches+' switches · Realized '+money(realized)+' · Open '+money(mark)+'</p>':'')+
  '<section>'+table(['Round','Start','Wait','Ride','Swaps','Switches','Move','Above target','Peak net','Giveback','Peak to sale','Net','Balance'],closed)+'</section>'+
+ voteTable(events,table)+
  '<h2>Trade decisions</h2><p>Swap times are UTC. Multiple swaps can share a clock tick. Ride starts at BUY. Peak net estimates the result at the highest observed price using the exit fee. Giveback is the difference between peak net and actual paper sale net. Above target is the extra sale proceeds beyond +0.25%, after the sale fee, already included in net. Peak to sale measures active time since the first observation of that high.</p>'+
  '<section>'+table(['Round','Swap time','Action','Reason','Buy / sell USD','Speed %/s','Up / down / flat','Count / size','Swap USD','Fill USD','Sale net'],detail.map(e=>[e.round,e.swap_utc.slice(11,19),e.event,e.reason,e.sample_swaps?e.buy_volume_usd.toFixed(2)+' / '+e.sell_volume_usd.toFixed(2):'—',e.sample_swaps?e.velocity_pct_s.toFixed(3):'—',[e.up,e.down,e.flat].join(' / '),e.interval_count+' / '+e.interval_size,fmt(e.quote_usd),e.fill_usd?fmt(e.fill_usd):'—',e.sale_net===''?'—':money(e.sale_net)]))+'</section>'
 }
@@ -224,7 +258,7 @@ function accept(q){
   if(!live()){stopForGap();return}
   // Attribute each swap to its own instant inside the feed batch.
   advanceClock(Math.min(Date.now(),q.time+feedDelay));
-  roundSwaps++;block.n++;block[m>0?'up':m<0?'down':'flat']++;
+  roundSwaps++;if(riding)rideTrades++;block.n++;block[m>0?'up':m<0?'down':'flat']++;
   watch()
  }
 }
@@ -277,6 +311,7 @@ let high=0,low=0,capturing=false,riding=false,evidence=null;
 const watching=()=>$('watch').checked;
 const phase=()=>dir>0?'RIDE':(capturing?'CAPTURE':'WAIT');
 function startLeg(){
+ rideTrades=0;lastVote=null;
  high=low=price;capturing=false;riding=dir===1;evidence=null
 }
 function estimate(){
@@ -310,23 +345,29 @@ function watch(){
  if(auto&&dir<0&&!capturing&&price<high){
   capturing=true;low=price;observe('Capture','Price fell from high')
  }
- if(auto&&block.n>0&&evidence?.turned){
-  if(dir<0&&capturing){enterRide('Rebound confirmed');return}
-  if(riding){finishSale('Downturn confirmed');return}
+ if(auto&&block.n>0){
+  if(dir<0&&capturing&&evidence?.turned){enterRide('Rebound confirmed');return}
+  if(riding){
+   lastVote=evaluateRide();
+   if(lastVote.action==='RESET'){
+    finishSale('RESET '+lastVote.score+'%',lastVote);return
+   }
+   observe('Vote','RIDE '+lastVote.score+'%',voteFields(lastVote))
+  }
  }
  if(!full&&!review)return;
  decision=(review?'5 min review · ':'Interval · ')+phase();
  observe('Hold',(review?'5 min · ':'')+(auto?phase()+' · waiting':'Watcher off'));setBlock()
 }
-function finishSale(reason){
+function finishSale(reason,vote=null){
  const move=(price-entry)/entry,beforeFee=fees,held=units;
  const peakNet=held*high*(1-feeRate())-stake;
  const sale=sell(price),net=realized+sale;
  const extraUSD=held*Math.max(0,price-entry*1.0025)*(1-feeRate());
- observe('SELL',reason+' · '+pct(move*100),{peak_net_usd:peakNet,giveback_usd:Math.max(0,peakNet-sale),peak_to_sale_s:elapsed-peakAt,round_net:net,sale_net:sale,fill_usd:price,fee_paid:fees-beforeFee,above_target_usd:extraUSD});
+ observe('SELL',reason+' · '+pct(move*100),{...voteFields(vote),peak_net_usd:peakNet,giveback_usd:Math.max(0,peakNet-sale),peak_to_sale_s:elapsed-peakAt,round_net:net,sale_net:sale,fill_usd:price,fee_paid:fees-beforeFee,above_target_usd:extraUSD});
  rows.push({first,dir,sw:switches,t:elapsed,net});position=false;riding=false;
  if(rows.length===20||cap<=0){stopGame();return}
- const msg='Round '+rows.length+' sold at '+pct(move*100)+' in '+clock(elapsed)+' · '+money(net);
+ const msg='Round '+rows.length+' · '+reason+' · sold at '+pct(move*100)+' in '+clock(elapsed)+' · '+money(net);
  begin();note=msg+' · Next '+(dir>0?'BUY':'wait in USD')
 }
 function manual(d){
@@ -377,7 +418,7 @@ function render(){
 
  put('reason',over?'Window closed':position&&watching()?
   (dir<0?(capturing?'CAPTURE · Low $'+fmt(low)+' · Waiting for rebound':'WAIT · Tracking high $'+fmt(high)):
-  'RIDE · Peak $'+fmt(high)+' · Watching for a downturn'):
+  'RIDE · Peak $'+fmt(high)+' · Watching all five signals'):
   position?why:pick?'Manual opening choice':ok?(watching()?'Wait for a dip after Play':'Choose BUY manually'):'Waiting for today’s snapshot');
  put('clockLabel',position&&dir<0?'Window clock · starts at BUY':'Window clock');
  put('clock',(elapsed>300?'+':'')+clock(Math.abs(300-elapsed)),'big '+(elapsed>300?'r':'y'));
@@ -400,7 +441,9 @@ function render(){
  put('interval',block?b.n+' / '+b.size:'—');
  put('counts',b.up+' ↑   '+b.down+' ↓   '+b.flat+' flat');
  put('against',block&&!over?'Interval toward goal '+pct(dir*(price-b.start)/entry*100):'Waiting for an interval');
- put('decision',position&&watching()&&evidence?
+ put('decision',position&&watching()&&riding&&lastVote?
+  lastVote.action+' '+lastVote.score+'% · '+rows.length+'/20 closed · '+lastVote.points.map(x=>x+'%').join(' + '):
+  position&&watching()&&evidence?
   'Last '+evidence.n+' swaps · Buy $'+evidence.buy.toFixed(2)+' · Sell $'+evidence.sell.toFixed(2)+' · '+pct(evidence.speed)+'/s':
   decision||'Each trade counts, including unchanged prices.');
  $('intervalbar').style.width=(b.size?100*b.n/b.size:0)+'%';
