@@ -24,7 +24,9 @@ async function test(prefix){
   await run('nextPoll=0;poll()');assert.equal(run('seq'),total);
   if(prefix==='p'){
    el.play.onclick();assert(run('active'));
-   now+=2000;run('update()');assert(run('active'));
+   for(let j=0;j<20;j++){now+=1000;run('update()');assert(run('active'))}
+   assert(run('tape.some(q=>q.flow>0)&&tape.some(q=>q.flow<0)'));
+   console.log(run("journal.map(x=>x.event).join(' ')"));
    run('stopForGap()');assert(run('paused'));
   }
   console.log(run('venue'),count,'swaps,',el.status.textContent,el.note.textContent);
@@ -36,27 +38,30 @@ async function test(prefix){
  el.sell.onclick();el.play.onclick();
  assert(run('active&&dir===-1&&!units'));
  assert.equal(run('block.size'),Math.max(1,Math.round(count/20)));
- run('elapsed=80;price=entry*.9975;watch();render()');
- assert(run('cap===10&&rows.length===0&&units>0&&elapsed===80'));
- run('price=entry*.999;block.n=block.size-1;watch()');assert.equal(run('dir'),1);
- run('block.n++;watch()');assert(run('dir===-1&&!units&&Math.abs(cap-9.99)<1e-8&&elapsed===80'));
- if(!data)assert.equal(run('block.size'),24);
- run('price=entry*.999;watch();render()');assert.equal(el.float.textContent,'$0.0000');
- // A 3% swap sells at the observed price and the next buy uses all proceeds.
- run('reset();manual(1);$("play").onclick();price=entry*1.03;watch()');
- assert(run("Math.abs(cap-10.3)<1e-9 && journal[1].fill_usd===price && Math.abs(journal[1].above_target_usd-.275)<1e-9"));
- run('if(dir<0)manual(1)');
- assert(run('stake===cap&&stake>10'));
- // A partial interval waits until five minutes. The switch preserves clock and losses.
- run('reset();manual(1);$("play").onclick();elapsed=299;price=entry*.98;block.n=2;watch()');
- assert(run('dir===1&&block.size===25'));
- run('elapsed=300;watch()');
- assert(run('dir===-1&&elapsed===300&&reviewAt===600&&Math.abs(cap-9.8)<1e-9&&switches===1'));
- assert(run('Math.abs(journal.at(-1).goal_remaining-.7)<1e-9'));
- run('price=entry*.996;watch();price=entry*1.01;watch()');
- assert(run('Math.abs(rows[0].net+.102)<1e-9 && Math.abs(cap-9.898)<1e-9'));
- run('reset();manual(1);$("play").onclick();elapsed=300;price=entry*1.001;block.n=1;watch()');
- assert(run('dir===1&&switches===0&&reviewAt===600&&block.n===0'));
+ const swap=(p,flow)=>run('accept({p:'+p+',flow:'+flow+',time:feedNow(),id:quote.id+1})');
+ // New lows are observations, not entries. A weak buy cannot offset sell pressure.
+ swap(49.7,-100);swap(49.4,-100);swap(49.41,1);
+ assert(run("capturing&&!units&&low===49.4&&dir===-1"));
+ swap(49.2,-50);swap(49.8,500);
+ assert(run("units>0&&entry===49.8&&rows.length===0&&switches===1"));
+ swap(50.2,100);swap(51,100);swap(52,100);
+ assert(run("riding&&high===52&&units>0&&!rows.length"));
+ swap(51.99,-1);assert(run("riding&&units>0"));
+ swap(51.5,-2000);
+ assert(run("rows.length===1&&Math.abs(cap-10*51.5/49.8)<1e-9&&dir===-1&&!units"));
+ assert(run("journal.find(e=>e.event==='Target').fill_usd===51.5&&reportCSV().includes('velocity_change')"));
+ swap(52,100);assert(run("!units&&!capturing"));
+ // A late reversal below the threshold must report the loss.
+ run('reset();manual(1);$("play").onclick()');swap(53,3000);swap(51,-7000);
+ assert(run("rows[0].net<0&&dir===-1&&journal.find(e=>e.event==='Target').above_target_usd===0"));
+ run('reset();manual(1);$("play").onclick();elapsed=299');swap(50,-200);
+ assert(run("dir===1"));run('elapsed=300');swap(49,-5000);
+ assert(run("dir===-1&&reviewAt===600&&realized<0&&elapsed===300"));
+ // Missing pressure cannot confirm a turn.
+ run('reset();tape=Array(490).fill(quote);manual(-1);$("play").onclick()');
+ swap(48,0);swap(49,0);assert(run('capturing&&!units'));
+ run('block.n=block.size;watch()');assert.equal(run('block.size'),24);
+ run('price=quote.p');
  run('reset();manual(1);$("play").onclick();$("watch").checked=false;for(let j=0;j<20;j++){if(dir<0)manual(1);price=entry*1.0025;watch()}render()');
  assert(run('rows.length===20&&over&&!active&&!units&&Math.abs(cap-10*1.0025**20)<1e-8'));
  assert.equal(run("journal.filter(e=>e.event==='Target').length"),20);
