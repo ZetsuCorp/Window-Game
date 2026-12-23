@@ -44,8 +44,13 @@ async function test(prefix){
  run('price=entry*.999;watch();render()');assert.equal(el.float.textContent,'$0.0000');
  run('reset();manual(1);$("play").onclick();$("watch").checked=false;for(let j=0;j<20;j++){if(dir<0)manual(1);price=entry*1.0025;watch()}render()');
  assert(run('rows.length===20&&over&&!active&&!units&&Math.abs(cap-10.5)<1e-8'));
+ assert.equal(run("journal.filter(e=>e.event==='Target').length"),20);
+ assert(run("reportHTML().includes('20 / 20 closed') && reportCSV().includes('interval_size')"));
+ assert(run('over&&rows.length===20&&Math.abs(cap-10.5)<1e-8'));
  run('reset();$("watch").checked=true;$("fee").value=0.1;manual(1);$("play").onclick();manual(-1)');
  assert(run('units===0&&Math.abs(cap+fees-10)<1e-8&&fees>0'));
+ assert(run("journal.length===2 && Math.abs(journal[1].sale_net+fees)<1e-8"));
+ assert(run("reportCSV().includes('Snapshot') && active && rows.length===0"));
  now+=31000;run('update()');assert(run('paused&&!active'));
  console.log('Window mechanics passed');
 }

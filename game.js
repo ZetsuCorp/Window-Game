@@ -110,7 +110,79 @@ function marketSetup(){
 }
 let units=0,paid=0;
 let cap,rows,active,over,position,elapsed,total,fees,switches,realized,first,entry,stake,dir,why,note,pick,paused;
+// Observations only. No report action changes play or the swap queue.
+let journal=[],roundSwaps=0,startedAt='',blockVolume=0;
+function record(event,reason,extra={}){
+ const b=block||{},mark=units?units*price-stake:0;
+ return {round:rows.length+1,event,reason,recorded_utc:new Date(Date.now()).toISOString(),
+ swap_utc:quote?new Date(quote.time).toISOString():'',swap_id:quote?.key||'',round_clock_s:elapsed,
+ window_clock_s:total,round_swaps:roundSwaps,switches,watcher:$('watch').checked,
+ direction:dir===1?'BUY':'USD',day_open:opening,quote_usd:price,entry_usd:entry,
+ five_min_at_interval_start:blockVolume,interval_size:b.size,interval_count:b.n,
+ up:b.up,down:b.down,flat:b.flat,interval_start:b.start,fee_pct:feeRate()*100,
+ fees_total:fees,units,cash:cap-stake,open_pnl:mark,balance:cap+mark,
+ round_net:realized+mark,fill_usd:'',sale_net:'',fee_paid:0,...extra}
+}
+function observe(...args){journal.push(record(...args))}
+function reportStats(){
+ let wins=0,losses=0,gain=0,loss=0,sw=0;
+ for(const r of rows){sw+=r.sw;if(r.net>0){gain+=r.net;wins++}else if(r.net<0){loss+=r.net;losses++}}
+ return {wins,losses,gain,loss,sw,net:gain+loss}
+}
+function summaryLine(){
+ const s=reportStats();
+ return s.wins+(s.wins===1?' win ':' wins ')+money(s.gain)+' · '+s.losses+(s.losses===1?' loss ':' losses ')+money(s.loss)+' · Closed '+money(s.net)
+}
+function snapshot(){
+ const events=journal.slice(),stamp=new Date(Date.now()).toISOString();
+ if(position)events.push(record('Snapshot',paused?'Paused':'In progress'));
+ return {events,stamp}
+}
+function csvCell(x){
+ let s=String(x??'');
+ if(typeof x==='string'&&/^\s*[=+@-]/.test(s))s="'"+s;
+ return '"'+s.replaceAll('"','""')+'"'
+}
+function reportCSV(){
+ const {events,stamp}=snapshot();
+ if(!events.length)return '';
+ const metadata={mint,pool,venue,symbol:coin,started_utc:startedAt,exported_utc:stamp};
+ const lines=[Object.keys(metadata).concat(Object.keys(events[0])).join(',')];
+ for(const e of events)lines.push(Object.values(metadata).concat(Object.values(e)).map(csvCell).join(','));
+ return lines.join('\r\n')
+}
+function reportHTML(){
+ const {events,stamp}=snapshot(),s=reportStats();
+ const esc=x=>String(x??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;');
+ const table=(headers,data)=>'<table><thead><tr>'+headers.map(x=>'<th>'+esc(x)+'</th>').join('')+'</tr></thead><tbody>'+data.map(row=>'<tr>'+row.map(x=>'<td>'+esc(x)+'</td>').join('')+'</tr>').join('')+'</tbody></table>';
+ const detail=events.filter(e=>e.event!=='Hold');
+ const closed=rows.map((r,i)=>{
+  const end=detail.find(e=>e.round===i+1&&e.event==='Target');
+  return [i+1,r.first===1?'BUY':'USD',clock(r.t),end?.round_swaps,r.sw,money(r.net-end.sale_net),money(end.sale_net),money(r.net),'$'+end.balance.toFixed(4)]
+ });
+ const mark=units?units*price-stake:0;
+ return '<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Window report · '+esc(coin)+'</title>'+
+ '<style>body{font:14px/1.45 system-ui;color:#211733;margin:4%;max-width:1100px;overflow-wrap:anywhere}h1,h2{margin-bottom:4px;color:#542a8d}button{float:right;background:#542a8d;color:white;border:0;border-radius:8px;padding:12px;cursor:pointer}table{border-collapse:collapse;font:12px/1.4 system-ui;font-variant-numeric:tabular-nums;width:100%}td,th{border-bottom:1px solid #e1dbea;text-align:right;padding:6px}th{color:#542a8d}tr{break-inside:avoid}h2{break-after:avoid}small{display:block}section{overflow:auto} @media print{button{display:none}body{margin:0;font-size:10pt}section{overflow:visible}table{font-size:8pt}td,th{padding:4px} @page{size:landscape;margin:12mm}}</style>'+
+ '<button onclick="window.print()">Print / Save PDF</button><b>THE WINDOW GAME · PAPER TRADING</b><h1>'+esc(coin)+' · Window report</h1>'+
+ '<small>'+esc(venue)+' · Solana · 60s feed delay · '+stamp+'<br>Mint '+esc(mint)+'<br>Pool '+esc(pool)+'</small>'+
+ '<h2>'+rows.length+' / 20 closed · '+clock(total)+' in play</h2>'+summaryLine()+
+ '<p>Starting balance $10.0000 · Current $'+(cap+mark).toFixed(4)+' · Fees $'+fees.toFixed(4)+' · '+s.sw+' switches in closed rounds</p>'+
+ (position?'<p>Round '+(rows.length+1)+' open · '+(dir===1?'BUY':'USD')+' · '+switches+' switches · Realized '+money(realized)+' · Open '+money(mark)+'</p>':'')+
+ '<section>'+table(['Round','Start','Clock','Swaps','Switches','Prior sales','Target sale','Net','Balance'],closed)+'</section>'+
+ '<h2>Trade decisions</h2><p>Swap times are UTC. Multiple swaps can share a clock tick. The target sale uses the paper fill at +0.25%. Prior sales and fees affect the round result.</p>'+
+ '<section>'+table(['Round','Swap time','Action','Reason','Up / down / flat','Count / size','Swap USD','Fill USD','Sale net'],detail.map(e=>[e.round,e.swap_utc.slice(11,19),e.event,e.reason,[e.up,e.down,e.flat].join(' / '),e.interval_count+' / '+e.interval_size,fmt(e.quote_usd),e.fill_usd?fmt(e.fill_usd):'—',e.sale_net===''?'—':money(e.sale_net)]))+'</section>'
+}
+function exportReport(csv){
+ const url=URL.createObjectURL(new Blob([csv?reportCSV():reportHTML()],{type:csv?'text/csv;charset=utf-8':'text/html;charset=utf-8'}));
+ const a=document.createElement('a');a.href=url;
+ if(csv)a.download='Window-'+mint.slice(0,8)+'-'+Date.now()+'.csv';
+ else{a.target='_blank';a.rel='noopener'}
+ a.click();setTimeout(()=>URL.revokeObjectURL(url),60000)
+}
+$('report').onclick=()=>exportReport(false);
+$('csv').onclick=()=>exportReport(true);
 function reset(){
+ journal=[];roundSwaps=0;startedAt='';blockVolume=0;
  units=paid=0;cap=10;rows=[];active=over=position=paused=false;elapsed=total=fees=switches=realized=entry=stake=dir=pick=0;carry=0;block=null;decision="";
  why='';note='Waiting for a live quote and today’s opening price.';render()
 }
@@ -123,11 +195,12 @@ const live=()=>synced&&quote&&Date.now()-lastSuccess<30000&&feedNow()-quote.time
 const ready=()=>live()&&tape.length>0&&opening>0&&dateKey===dayKey(feedNow());
 function setBlock(){
  prune(feedNow());
+ blockVolume=tape.length;
  const raw=tape.length+carry,size=Math.max(1,Math.round(raw/20));
  block={start:price,size,up:0,down:0,flat:0,n:0,remainder:raw<20?0:raw-size*20}
 }
 function stopForGap(){
- if(active){active=false;paused=true;note='Feed interrupted. Resume when the trade count is complete.'}
+ if(active){active=false;paused=true;observe('Pause','Feed gap');note='Feed interrupted. Resume when the trade count is complete.'}
 }
 function accept(q){
  if(active&&(q.time-quote.time>=30000||Date.now()-wall>15000||!opening||dateKey!==dayKey(q.time)))stopForGap();
@@ -138,7 +211,7 @@ function accept(q){
  if(active&&position&&q.id>gameId){
   gameId=q.id;
   if(!live()){stopForGap();return}
-  block.n++;block[m>0?'up':m<0?'down':'flat']++;
+  roundSwaps++;block.n++;block[m>0?'up':m<0?'down':'flat']++;
   watch()
  }
 }
@@ -161,15 +234,21 @@ function sell(x){
  return net
 }
 function begin(){
+ roundSwaps=0;if(!startedAt)startedAt=new Date(Date.now()).toISOString();
+ const beforeFee=fees;
  elapsed=0;switches=realized=0;position=true;entry=price;dir=first=pick||call();if(dir===1)buy();
  why=dir===1?'Holding '+coin+' for the 0.25% target.':'Holding USD. Waiting to buy '+coin+'.';
- setBlock();pick=0;note='Round '+(rows.length+1)+' opened '+(dir===1?'BUY at $':'in USD at $')+fmt(entry)
+ setBlock();
+ observe(dir===1?'BUY':'USD',pick?'Manual open':dir===1?'Below day open':'At or above day open',{fill_usd:dir===1?price:'',fee_paid:fees-beforeFee});
+ pick=0;note='Round '+(rows.length+1)+' opened '+(dir===1?'BUY at $':'in USD at $')+fmt(entry)
 }
 function flip(d,reason){
  if(!active||!position||d===dir||!ready())return;
+ const beforeFee=fees;
  let value=units?sell(price):0;realized+=value;
- if(cap<=0){stopGame();return}
+ if(cap<=0){observe('SELL','Balance exhausted',{sale_net:value,fill_usd:price,fee_paid:fees-beforeFee});stopGame();return}
  dir=d;entry=price;if(d===1)buy();switches++;why=reason;
+ observe(side(d),reason.startsWith('Manual')?'Manual switch':reason.startsWith('Reentry')?'Reentry at −0.25%':'Adverse interval',{sale_net:d<0?value:'',fill_usd:price,fee_paid:fees-beforeFee});
  setBlock();note='Switch '+switches+' → '+side(dir)+(d<0?' · Realized '+money(value):' · Holding '+coin)+' · Clock continues.'
 }
 function stopGame(){
@@ -181,7 +260,9 @@ function watch(){
  if(dir<0){
    if($('watch').checked){flip(1,'Reentry reached. Bought '+coin+' with available cash.');return}
   }else{
+  const beforeFee=fees;
   let net=realized+sell(entry*1.0025);
+  observe('Target','SELL at +0.25%',{round_net:net,sale_net:net-realized,fill_usd:entry*1.0025,fee_paid:fees-beforeFee});
  rows.push({first,dir,sw:switches,t:elapsed,net});position=false;
  if(rows.length===20||cap<=0){stopGame();return}
  let msg='Round '+rows.length+' reached 0.25% in '+clock(elapsed)+' · '+money(net);
@@ -194,7 +275,7 @@ function watch(){
  const reverse=$('watch').checked&&change<0;
  decision='Last interval · '+block.up+' ↑ '+block.down+' ↓ '+block.flat+' flat · '+pct(change)+' toward goal · '+(reverse?'Switch':'Hold');
  if(reverse)flip(-dir,'The completed interval moved away from the goal.');
- else setBlock()
+ else {observe('Hold',$('watch').checked?(change===0?'Flat interval':'Favorable interval'):'Watcher off');setBlock()}
 }
 function manual(d){
  if(!ready()||over)return;
@@ -204,10 +285,10 @@ function manual(d){
 }
 $('buy').onclick=()=>manual(1);$('sell').onclick=()=>manual(-1);
 $('play').onclick=()=>{
- if(active){active=false;paused=true;note='Paused. Your paper entry is held.'}
+ if(active){active=false;paused=true;observe('Pause','Manual pause');note='Paused. Your paper entry is held.'}
  else if(ready()&&!over){
  price=quote.p;wall=Date.now();gameId=quote.id;active=true;paused=false;
- if(!position)begin();else{setBlock();note='Resumed at the latest quote.';watch()}
+ if(!position)begin();else{setBlock();observe('Resume','Fresh interval');note='Resumed at the latest quote.';watch()}
  }
  render()
 };
@@ -230,6 +311,8 @@ function graph(id,a,mini){
  g.fillStyle=color;g.beginPath();g.arc(right,Y(a.at(-1)),3.5,0,Math.PI*2);g.fill()
 }
 function render(){
+ $('report').disabled=$('csv').disabled=!journal.length;
+ put('closedStats',journal.length?summaryLine():'Reports are available after Play. Export before resetting or refreshing.');
  const ok=ready(),n=rows.length,d=position?dir:pick||(ok?call():0),p=position?dir*(price-entry)/entry:0,f=units?units*price-stake:0,e=cap+f-10;
  put('status',live()?'● Solana · 60s delay':!mint?'Solana':pool?'Solana · Waiting':'Solana · Mint lookup','tag '+(live()?'g':'y'));
  put('balance','$'+(cap+f).toFixed(4));put('earned',money(e),'big '+col(e));put('rounds',n+' / 20');put('wins',rows.filter(r=>r.net>0).length+' profitable');put('total',clock(total));
@@ -273,7 +356,7 @@ let wall=Date.now();
 function update(){
  let now=Date.now();drain();poll();
  let ok=!!ready();
- if(active&&(!ok||now-wall>15000)){active=false;paused=true;note='Feed interrupted. Press Resume to continue from your entry.'}
+ if(active&&(!ok||now-wall>15000)){active=false;paused=true;observe('Pause','Feed interrupted');note='Feed interrupted. Press Resume to continue from your entry.'}
  if(active){let seconds=Math.max(0,(now-wall)/1000);elapsed+=seconds;total+=seconds}
  wall=now;
  if(!historyBusy&&(now-historyStamp>300000||dateKey!==dayKey(feedNow()))&&now-lastHistoryTry>12000){lastHistoryTry=now;historyData()}
