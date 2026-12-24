@@ -206,6 +206,42 @@ async function test(prefix){
  assert(run("journal.length===3 && Math.abs(journal[1].sale_net+fees)<1e-8"));
  assert(run("reportCSV().includes('Snapshot') && active && rows.length===1"));
  now+=31000;run('update()');assert(run('paused&&!active'));
+ run('reset();lastSuccess=Date.now();dateKey=dayKey(feedNow());$("fee").value=0');
+ swap(run("price"),0);
+ const roundsInput=el.roundLimit;
+ assert.equal(roundsInput.value,'20');
+ for(const bad of ['','0','2.5','-2','Infinity']){
+  roundsInput.value=bad;roundsInput.oninput();el.play.onclick();
+  assert(el.play.disabled&&run('!active&&!position'))
+ }
+ roundsInput.value='30';roundsInput.oninput();el.play.onclick();
+ assert(roundsInput.disabled&&run('active&&roundLimit===30'));
+ assert.equal(el.timeGoal.textContent,'150-minute goal');
+ assert(run('block.size===Math.max(1,Math.round(tape.length/20))'));
+ for(let i=0;i<50;i++){
+  el.buy.onclick();
+  if(i===19){
+   const before=run('JSON.stringify([cap,entry,units,rows,journal,block,total])');
+   el.extend.onclick();
+   assert.equal(before,run('JSON.stringify([cap,entry,units,rows,journal,block,total])'));
+   assert(run('roundLimit===50&&active'));
+  }
+  if(i===20){
+   el.play.onclick();el.play.onclick();assert(run('active&&rows.length===20'));
+   now+=31000;run('update();lastSuccess=Date.now()');assert(run('recovering'))
+  }
+  swap(run('entry*1.003'),100);run('render()');
+  assert.equal(run('rows.length'),i+1);
+  if(i<49)assert(run('active&&!over'))
+ }
+ assert(run('over&&!active&&Math.abs(cap-10*1.003**50)<1e-7'));
+ assert.equal(el.rounds.textContent,'50 / 50');
+ assert.equal(el.timeGoal.textContent,'250-minute goal');
+ assert(run("reportHTML().includes('50 / 50 closed')&&reportCSV().includes('total_rounds')"));
+ assert(run("journal.filter(e=>e.event==='SELL'&&e.score_pct===60).length===50"));
+ assert(el.extend.disabled);
+ run('reset()');assert(!roundsInput.disabled&&roundsInput.value==='50');
+ console.log('Custom rounds passed: 30 extended to 50, resume, compounding, scoring, reports and exact stop');
  console.log('Window mechanics passed');
 }
 (async()=>{await test(null);await test("collector");if(process.env.WG_DATA){await test('p');await test('r');await test('')}})()

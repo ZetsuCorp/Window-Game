@@ -7,8 +7,14 @@
 #startingAmount{flex:1 1 68px;width:0;min-width:55px;margin:0;padding:6px 8px;color:#fff;font-size:16px;font-variant-numeric:tabular-nums}
 #startingAmount:focus{outline:2px solid #bb96ff}#startingAmount:disabled{color:#d2c7df;background:transparent;border-color:transparent;padding-left:0;opacity:1}
 .stats .big{overflow-wrap:anywhere}#amountError:empty{display:none}
+#roundLimit{width:0;flex:1 1 48px;min-width:42px;margin:0;padding:6px;color:#fff;font-size:16px}
+#roundLimit:disabled{opacity:1;background:transparent;border-color:transparent}
+#extend{padding:7px 10px;background:#49316e;color:#f3eaff;font-size:13px}
+#roundError:empty{display:none}#rounds{overflow-wrap:anywhere}#slots{grid-template-columns:repeat(20,minmax(0,1fr))}
+#slots .tile{font-size:12px;min-width:0;overflow:hidden}
+@media(max-width:715px){#slots{grid-template-columns:repeat(10,minmax(0,1fr))}#extend{padding:7px 5px}#roundLimit{font-size:16px;padding:5px 2px}}
 </style></head><body><main>
-<header><div><h1><span class="v">↗↘</span> The Window Game</h1><small>ZETSU R&amp;D &nbsp; / &nbsp; 0.11 &nbsp; · &nbsp; Paper trading</small></div><span class="tag y" id="status">Solana</span></header>
+<header><div><h1><span class="v">↗↘</span> The Window Game</h1><small>ZETSU R&amp;D &nbsp; / &nbsp; 0.12 &nbsp; · &nbsp; Paper trading</small></div><span class="tag y" id="status">Solana</span></header>
 <form class="card" id="selectCoin">
 <label class="cap" for="coin">Solana mint</label>
 <input id="coin" required autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste token mint address">
@@ -19,8 +25,8 @@
 <div class="stats">
 <div class="card"><div class="cap">Balance</div><div class="big" id="balance">$10.0000</div><label class="amountRow" for="startingAmount">Start ($)<input id="startingAmount" type="number" aria-label="Starting amount in USD" inputmode="decimal" autocomplete="off" required min="0.0001" step="0.0001" value="10"></label><small class="r" role="alert" id="amountError"></small></div>
 <div class="card"><div class="cap">Earnings</div><div class="big y" id="earned">$0.0000</div><small>Goal +$0.50</small><br><small id="goalDelta"></small></div>
-<div class="card"><div class="cap">Rounds</div><div class="big" id="rounds">0 / 20</div><small id="wins">0 profitable</small></div>
-<div class="card"><div class="cap">Time in play</div><div class="big" id="total">00:00</div><small>100-minute goal</small></div>
+<div class="card"><div class="cap">Rounds</div><div class="big" id="rounds">0 / 20</div><div class="amountRow"><label for="roundLimit">Total</label><input id="roundLimit" aria-label="Total game rounds" required type="number" inputmode="numeric" autocomplete="off" min="1" step="1" value="20"><button type="button" id="extend" aria-label="Add 20 rounds">+20</button></div><small id="roundError" role="alert" class="r"></small><small id="wins">0 profitable</small></div>
+<div class="card"><div class="cap">Time in play</div><div class="big" id="total">00:00</div><small id="timeGoal">100-minute goal</small></div>
 </div>
 <section class="grid"><div class="card">
 <div class="row"><div><div class="cap" id="market">Solana</div><div id="price" class="big">—</div></div><div style="text-align:right"><div class="cap">Last move</div><div class="big" id="change">—</div></div></div>
@@ -56,7 +62,7 @@
 <div class="pair"><button type="button" disabled id="report">View / print report</button><button type="button" disabled id="csv">Export CSV</button></div><div class="scroll"><table><thead><tr><th>Round</th><th>Opening</th><th>Finish</th><th>Switches</th><th>Time</th><th>Net</th></tr></thead><tbody id="hist"></tbody></table></div></div>
 <details><summary>Watcher settings</summary><div class="fields">
 <label>Fee per side %<input type="number" min="0" max="1" step=".01" id="fee" value="0"></label></div>
-<small>The watcher tracks a dip from the running high and buys on a confirmed rebound. RIDE and its five-minute clock start at BUY. Each new swap during RIDE gets five votes. Reaching +0.25%, falling one goal distance from the ride high and a confirmed downturn each add 20% for YES. Time and velocity each add 20% for NO on the same check of 20 completed game rounds. A score above 50% sells at the observed price and returns to WAIT. Below 50% holds. Five-minute reviews and dynamic intervals continue. With Watcher off, use BUY and SELL manually. Each BUY uses the available paper balance. The purchase budget includes the entry fee. Sales deduct the exit fee. No wallet, orders, slippage or funding.</small></details>
+<small>The watcher tracks a dip from the running high and buys on a confirmed rebound. RIDE and its five-minute clock start at BUY. Each new swap during RIDE gets five votes. Reaching +0.25%, falling one goal distance from the ride high and a confirmed downturn each add 20% for YES. Time and velocity each add 20% for NO on the same check of whether all selected rounds have closed. A score above 50% sells at the observed price and returns to WAIT. Below 50% holds. Five-minute reviews and dynamic intervals continue. With Watcher off, use BUY and SELL manually. Each BUY uses the available paper balance. The purchase budget includes the entry fee. Sales deduct the exit fee. No wallet, orders, slippage or funding.</small></details>
 <details><summary>Price feed</summary><small>Solana · <span id="pairName"></span> · <a id="tradesLink" target="_blank" rel="noopener">GeckoTerminal pool</a>. The Window uses individual swaps from the first matching ranked pool, with a 60-second buffer for cached batches. The rolling count includes unique received swaps. Missing batches are flagged and late records update the count without replaying trades. The price chart shows the latest trades. Day history uses five-minute candles. After a feed gap, an unfinished game continues automatically on the first fresh swap. The watcher evaluates that price with the original entry. Press Pause to keep the game paused until you choose Resume. Missed movements cannot be reconstructed. Keep this page open. Refreshing resets the window.</small></details>
 <footer>THE WINDOW GAME &nbsp; / &nbsp; <span id="footPair"></span></footer></main>
-<script src="game.js?v=011amount"></script></body></html>
+<script src="game.js?v=012rounds"></script></body></html>
