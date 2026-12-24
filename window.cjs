@@ -178,6 +178,29 @@ async function test(prefix){
  run('reset();$("play").onclick();stopForGap();reset()');swap(run('price'),0);
  assert(run('!active&&!recovering&&!position&&rows.length===0'));
  console.log('Feed recovery passed: round 15, fresh price, manual pause, reset and round 20');
+ const input=el.startingAmount;
+ assert.equal(input.value,'10');
+ for(const bad of ['', '0','-1','0.00001','invalid']){
+  input.value=bad;input.oninput();el.play.onclick();
+  assert(el.play.disabled&&run('!active&&!position&&cap===10'));
+ }
+ input.value='25.50';input.oninput();
+ assert.equal(el.balance.textContent,'$25.5000');
+ assert.equal(el.earned.textContent,'$0.0000');
+ assert.equal(el.goalDelta.textContent,'$0.5000 to goal');
+ el.buy.onclick();el.play.onclick();
+ assert(input.disabled&&run('stake===25.5&&cap===25.5'));
+ el.play.onclick();assert(input.disabled);el.play.onclick();
+ swap(run('entry*1.01'),100);run('render()');
+ assert.equal(el.balance.textContent,'$25.7550');
+ assert.equal(el.earned.textContent,'+$0.2550');
+ assert.equal(el.goalDelta.textContent,'$0.2450 to goal');
+ assert(run("reportHTML().includes('Starting balance $25.5000')"));
+ assert(run("reportCSV().includes('starting_balance_usd')&&reportCSV().includes('25.5')"));
+ el.buy.onclick();assert(run('Math.abs(stake-25.755)<1e-8'));
+ run('reset()');assert(!input.disabled&&run('cap===25.5'));
+ input.value='10';input.oninput();
+ console.log('Custom starting amount, purchases, compounding, earnings, reports and reset passed');
  run('reset();$("watch").checked=true;$("fee").value=0.1;manual(1);$("play").onclick();manual(-1)');
  assert(run('units===0&&Math.abs(cap+fees-10)<1e-8&&fees>0'));
  assert(run("journal.length===3 && Math.abs(journal[1].sale_net+fees)<1e-8"));
